@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Социальная сеть на Supabase</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/@supabase/supabase-js@2"></script>
+    <style>
+        /* Лёгкая кастомизация */
+        body { background: #f3f4f6; }
+        .post-card { transition: all 0.2s; }
+        .post-card:hover { transform: translateY(-2px); box-shadow: 0 10px 20px rgba(0,0,0,0.1); }
+    </style>
+</head>
+<body class="bg-gray-100">
+
+<div class="container mx-auto px-4 py-8 max-w-2xl">
+    <!-- ШАПКА С ВХОДОМ -->
+    <div class="bg-white rounded-lg shadow p-4 mb-6 flex justify-between items-center">
+        <h1 class="text-2xl font-bold text-indigo-600">✨ Лента друзей</h1>
+        <div id="auth-section"></div>
+    </div>
+
+    <!-- ФОРМА СОЗДАНИЯ ПОСТА (видна только авторизованным) -->
+    <div id="post-form" class="bg-white rounded-lg shadow p-4 mb-6 hidden">
+        <textarea id="post-content" rows="3" placeholder="Что у вас нового?" class="w-full border rounded-lg p-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
+        <div class="flex justify-end mt-2">
+            <button id="submit-post" class="bg-indigo-600 text-white px-4 py-2 rounded-lg hover:bg-indigo-700 transition">Опубликовать</button>
+        </div>
+    </div>
+
+    <!-- ЛЕНТА ПОСТОВ -->
+    <div id="feed" class="space-y-4"></div>
+</div>
+
+<script>
+    // 🔧 ВСТАВЬТЕ ВАШИ КЛЮЧИ ИЗ SUPABASE
+    const SUPABASE_URL = 'https://xaavbwusclyxmulsaxzg.supabase.co';
+    const SUPABASE_ANON_KEY = 'sb_publishable_aYyGFe9cdgO5rvf1ecPxCg_Zw-Ypmvj';
+
+    const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+    // --- ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ---
+    let currentUser = null;
+    let postsChannel = null;
+
+    // --- ОТРИСОВКА ЛЕНТЫ ---
+    async function renderFeed() {
+        const feedContainer = document.getElementById('feed');
+        feedContainer.innerHTML = '<div class="text-center py-10">Загрузка постов...</div>';
+
+        // 1. Загружаем все посты + джойним профиль автора
+        const { data: posts, error } = await supabase
+            .from('posts')
+            .select(`
+                *,
+                profiles:user_id ( username, full_name, avatar_url )
+            `)
+            .order('created_at', { ascending: false });
+
+        if (error) {
+            console.error(error);
+            feedContainer.innerHTML = '<div class="text-red-500">Ошибка загрузки</div>';
+            return;
+        }
+
+        if (!posts.length) {
+            feedContainer.innerHTML = '<div class="text-center text-gray-400">Нет постов. Напишите первый!</div>';
+            return;
+        }
+
+        let html = '';
+        for (let post of posts) {
+            const profile = post.profiles || { username: 'Аноним', full_name: 'Пользователь' };
+            html += `
+                <div class="post-card bg-white rounded-lg shadow p-4" data-post-id="${post.id}">
+                    <div class="flex items-center gap-3 mb-3">
+                        <img src="${profile.avatar_url || 'https://via.placeholder.com/40'}" class="w-10 h-10 rounded-full object-cover">
+                        <div>
+                            <p class="font-semibold">${profile.full_name}</p>
+                            <p class="text-xs text-gray-500">@${profile.username || 'user'}</p>
+                        </div>
+                    </div>
+                    <p class="text-gray-800 mb-3">${escapeHtml(post.content)}</p>
+                    ${post.image_url ? `<img src="${post.image_url}" class="rounded-lg mb-3 max-h-96 w-full object-cover">` : ''}
+                    <div class="text-xs text-gray-400 mb-2">${new Date(post.created_at).toLocaleString()}</div>
+                    
+                    <!-- Комментарии (загружаем отдельно) -->
+                    <div class="comments-section mt-3 border-t pt-3">
+                        <div class="comments-list" id="comments-${post.id}">
+                            <span class="text-sm text-gray-500">Загрузка комментариев...</span>
+                        </div>
+                        <div class="flex gap-2 mt-2">
+                            <input type="text" id="comment-input-${post.id}" placeholder="Написать комментарий..." class="flex-1 border rounded-lg p-1 text-sm">
+                            <button onclick="addComment(${post.id})" class="bg-gray-200 px-3 py-1 rounded-lg text-sm hover:bg-gray-300">→</button>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+        feedContainer.innerHTML = html;
+
+        // Подгружаем комментарии для каждого поста
+        for (let post of posts) {
+            loadComments(post.id);
+        }
+    }
+
+    // Загрузка комментариев для конкретного поста
+    async function loadComments(postId) {
+        const { data: comments, error } = await supabase
+            .from('comments')
+            .select(`*, profiles:user_id ( username, full_name, avatar_url )`)
+            .eq('post_id', postId)
+            .order('created_at', { ascending: true });
+
+        const container = document.getElementById(`comments-${postId}`);
+        if (error || !comments?.length) {
+            container.innerHTML = '<span class="text-sm text-gray-400">Нет комментариев. Будьте первым!</span>';
+            return;
+        }
+
+        let html = '';
+        for (let comment of comments) {
+            const user = comment.profiles || { full_name: 'Пользователь' };
+            html += `
+                <div class="text-sm mb-2 flex justify-between">
+                    <div><b>${user.full_name}</b> ${escapeHtml(comment.content)}</div>
+                    <div class="text-xs text-gray-400">${new Date(comment.created_at).toLocaleTimeString()}</div>
+                </div>
+            `;
+        }
+        container.innerHTML = html;
+    }
+
+    // Отправка комментария
+    window.addComment = async function(postId) {
+        if (!currentUser) {
+            alert("Войдите, чтобы комментировать");
+            return;
+        }
+        const input = document.getElementById(`comment-input-${postId}`);
+        const content = input.value.trim();
+        if (!content) return;
+
+        const { error } = await supabase.from('comments').insert({
+            post_id: postId,
+            user_id: currentUser.id,
+            content: content
+        });
+
+        if (!error) {
+            input.value = '';
+            loadComments(postId); // обновляем список после отправки
+        } else {
+            console.error(error);
+            alert("Ошибка отправки комментария");
+        }
+    };
+
+    // Экранирование HTML
+    function escapeHtml(str) {
+        if (!str) return '';
+        return str.replace(/[&<>]/g, function(m) {
+            if (m === '&') return '&amp;';
+            if (m === '<') return '&lt;';
+            if (m === '>') return '&gt;';
+            return m;
+        });
+    }
+
+    // --- СОЗДАНИЕ ПОСТА ---
+    async function createPost(content) {
+        if (!currentUser) return;
+        const { error } = await supabase.from('posts').insert({
+            user_id: currentUser.id,
+            content: content
+        });
+        if (error) {
+            alert("Ошибка создания поста");
+            console.error(error);
+        } else {
+            document.getElementById('post-content').value = '';
+            await renderFeed(); // принудительная перезагрузка ленты
+        }
+    }
+
+    // --- REAL-TIME ПОДПИСКА (Лента сама обновляется при новых постах/комментариях!) ---
+    function subscribeToRealtime() {
+        // Отписываемся от старого канала, если есть
+        if (postsChannel) {
+            supabase.removeChannel(postsChannel);
+        }
+
+        // Подписываемся на все изменения в таблицах posts и comments
+        postsChannel = supabase
+            .channel('public:posts')
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'posts' }, () => renderFeed())
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'comments' }, () => {
+                // Если комментарий добавлен — перезагружаем все комментарии в открытых постах
+                document.querySelectorAll('.post-card').forEach(card => {
+                    const postId = card.dataset.postId;
+                    if (postId) loadComments(postId);
+                });
+            })
+            .subscribe();
+    }
+
+    // --- АВТОРИЗАЦИЯ ЧЕРЕЗ GOOGLE ---
+    async function handleAuth() {
+        const { data, error } = await supabase.auth.signInWithOAuth({
+            provider: 'google',
+        });
+        if (error) console.error(error);
+    }
+
+    async function handleLogout() {
+        await supabase.auth.signOut();
+        window.location.reload();
+    }
+
+    async function loadUser() {
+        const { data: { user } } = await supabase.auth.getUser();
+        if (user) {
+            currentUser = user;
+            document.getElementById('auth-section').innerHTML = `
+                <div class="flex items-center gap-3">
+                    <span class="text-sm">${user.email}</span>
+                    <button onclick="handleLogout()" class="text-red-500 text-sm">Выйти</button>
+                </div>
+            `;
+            document.getElementById('post-form').classList.remove('hidden');
+            
+            // Проверяем, есть ли профиль, если нет — создаём
+            const { data: profile } = await supabase.from('profiles').select('id').eq('id', user.id).single();
+            if (!profile) {
+                await supabase.from('profiles').insert({
+                    id: user.id,
+                    full_name: user.user_metadata?.full_name || user.email,
+                    username: user.email.split('@')[0],
+                    avatar_url: user.user_metadata?.avatar_url
+                });
+            }
+        } else {
+            currentUser = null;
+            document.getElementById('auth-section').innerHTML = `<button onclick="handleAuth()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg">Войти через Google</button>`;
+            document.getElementById('post-form').classList.add('hidden');
+        }
+        await renderFeed();
+        subscribeToRealtime(); // запускаем realtime только после авторизации
+    }
+
+    // --- ЗАПУСК ПРИЛОЖЕНИЯ ---
+    document.getElementById('submit-post')?.addEventListener('click', () => {
+        const content = document.getElementById('post-content').value.trim();
+        if (content) createPost(content);
+        else alert("Напишите что-нибудь");
+    });
+
+    loadUser();
+</script>
+</body>
+</html>
